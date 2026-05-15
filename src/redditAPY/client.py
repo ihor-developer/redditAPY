@@ -1,16 +1,21 @@
+import json as jsonlib
 import threading
+import time
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 from curl_cffi.requests import Session
+from curl_cffi.requests.exceptions import RequestException
 
-from .auth import Authenticator
-from .exceptions import RedditError, RateLimitError, NotFoundError
+from .auth import Authenticator, OAuthToken
+from .cache import ResponseCache
+from .exceptions import NotFoundError, RateLimitError, RedditError, TokenError
 
 _OAUTH_BASE = "https://oauth.reddit.com"
-
 _QUARANTINE_COOKIE = '_options={"pref_quarantine_optin": true, "pref_gated_sr_optin": true}'
-
-_BUILTIN_IMPERSONATIONS = ["chrome124", "chrome123", "chrome120", "firefox125", "firefox124"]
+_REDDIT_HOSTS = {"oauth.reddit.com", "old.reddit.com", "reddit.com", "www.reddit.com"}
+_TRANSIENT_STATUS_CODES = {500, 502, 503, 504}
+_MAX_RETRY_DELAY_SECONDS = 5.0
 
 
 class Reddit:
@@ -18,17 +23,43 @@ class Reddit:
         self,
         timeout: int = 10,
         proxies: Optional[dict] = None,
+        cache_ttl: int = 3600,
+        cache_max_entries: int = 512,
+        max_retries: int = 2,
+        backoff_factor: float = 0.5,
     ):
         self._session = Session(impersonate="chrome124")
         if proxies:
             self._session.proxies.update(proxies)
         self._timeout = timeout
         self._auth = Authenticator(self._session)
-        self._rate_limit_remaining = 100
+        self._cache = ResponseCache(ttl_seconds=cache_ttl, max_entries=cache_max_entries)
+        self._rate_limit_remaining: int | None = None
         self._rate_limit_lock = threading.Lock()
+        self._max_retries = max(0, max_retries)
+        self._backoff_factor = max(0.0, backoff_factor)
 
-    def _build_headers(self) -> dict[str, str]:
-        token = self._auth.get_token()
+    @property
+    def rate_limit_remaining(self) -> int | None:
+        with self._rate_limit_lock:
+            return self._rate_limit_remaining
+
+    def clear_cache(self) -> None:
+        self._cache.clear()
+
+    def cache_info(self) -> dict[str, int | bool]:
+        return self._cache.info()
+
+    def close(self) -> None:
+        self._session.close()
+
+    def __enter__(self) -> "Reddit":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def _build_headers(self, token: OAuthToken) -> dict[str, str]:
         headers = {
             "Authorization": f"Bearer {token.access_token}",
             "Host": "oauth.reddit.com",
@@ -42,12 +73,63 @@ class Reddit:
 
     def _handle_rate_limit_headers(self, resp) -> None:
         remaining = resp.headers.get("x-ratelimit-remaining")
-        if remaining:
-            with self._rate_limit_lock:
-                self._rate_limit_remaining = int(float(remaining))
-                if self._rate_limit_remaining < 10:
-                    self._auth.force_refresh()
-                    self._rate_limit_remaining = 100
+        if remaining is None:
+            return
+        try:
+            value = int(float(remaining))
+        except (TypeError, ValueError):
+            return
+        with self._rate_limit_lock:
+            self._rate_limit_remaining = value
+        if value < 10:
+            try:
+                self._auth.force_refresh()
+            except TokenError:
+                pass
+
+    def _cache_key(self, method: str, path: str, params: dict[str, Any]) -> str:
+        return jsonlib.dumps(
+            {"method": method, "path": path, "params": params},
+            default=str,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+
+    def _sleep_before_retry(self, attempt: int, retry_after: float | None = None) -> None:
+        if retry_after is not None:
+            delay = retry_after
+        else:
+            delay = self._backoff_factor * (2 ** attempt)
+        time.sleep(min(delay, _MAX_RETRY_DELAY_SECONDS))
+
+    @staticmethod
+    def _parse_retry_after(resp) -> float | None:
+        value = resp.headers.get("retry-after")
+        if value is None:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _normalize_permalink(permalink: str) -> str:
+        parsed = urlparse(permalink.strip())
+        if parsed.scheme or parsed.netloc:
+            host = parsed.netloc.lower()
+            if host not in _REDDIT_HOSTS:
+                raise RedditError(f"Unsupported Reddit permalink host: {parsed.netloc}")
+            path = parsed.path
+        else:
+            path = permalink.strip()
+        path = path.rstrip("/")
+        if not path:
+            raise RedditError("Permalink must not be empty")
+        if not path.startswith("/"):
+            path = f"/{path}"
+        if not path.endswith(".json"):
+            path += ".json"
+        return path
 
     def _request(
         self,
@@ -56,67 +138,105 @@ class Reddit:
         params: Optional[dict] = None,
         data: Optional[dict] = None,
         json: Optional[dict] = None,
-    ) -> dict[str, Any]:
-        url = f"{_OAUTH_BASE}{path}"
-        params = params or {}
+    ) -> Any:
+        params = dict(params or {})
         params["raw_json"] = 1
-        headers = self._build_headers()
+        url = f"{_OAUTH_BASE}{path}"
+        cache_key = None
+        if method.upper() == "GET":
+            cache_key = self._cache_key(method.upper(), path, params)
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                return cached
 
-        token = self._auth.get_token()
-
-        resp = self._session.request(
-            method,
-            url,
-            headers=headers,
-            params=params,
-            data=data,
-            json=json,
-            timeout=self._timeout,
-            allow_redirects=True,
-            impersonate=getattr(token, "impersonate", "chrome124"),
-        )
-
-        self._handle_rate_limit_headers(resp)
-
-        if resp.status_code == 429:
-            retry_after = resp.headers.get("retry-after")
-            retry_secs = float(retry_after) if retry_after else None
-            self._auth.force_refresh()
-            raise RateLimitError(
-                f"Rate limited by Reddit", retry_after=retry_secs
-            )
-
-        if resp.status_code == 403:
-            retry_after = resp.headers.get("retry-after")
-            if retry_after:
-                raise RateLimitError(
-                    f"Rate limited (403)", retry_after=float(retry_after)
+        for attempt in range(self._max_retries + 1):
+            try:
+                token = self._auth.get_token()
+                headers = self._build_headers(token)
+                resp = self._session.request(
+                    method,
+                    url,
+                    headers=headers,
+                    params=params,
+                    data=data,
+                    json=json,
+                    timeout=self._timeout,
+                    allow_redirects=True,
+                    impersonate=token.impersonate,
                 )
-            raise RedditError(f"Forbidden (403): {path}\n{resp.text[:300]}")
+            except TokenError as exc:
+                if attempt >= self._max_retries:
+                    raise RedditError(f"Authentication failed for {path}: {exc}") from exc
+                self._sleep_before_retry(attempt)
+                continue
+            except RequestException as exc:
+                if attempt >= self._max_retries:
+                    raise RedditError(f"Request failed for {path}: {exc}") from exc
+                self._sleep_before_retry(attempt)
+                continue
 
-        if resp.status_code == 404:
-            raise NotFoundError(f"Not found: {path}")
+            self._handle_rate_limit_headers(resp)
 
-        if resp.status_code != 200:
-            raise RedditError(
-                f"HTTP {resp.status_code} for {path}: {resp.text[:300]}"
-            )
+            if resp.status_code == 401:
+                if attempt >= self._max_retries:
+                    raise RedditError(f"Unauthorized (401): {path}")
+                try:
+                    self._auth.force_refresh()
+                except TokenError:
+                    pass
+                self._sleep_before_retry(attempt)
+                continue
 
-        return resp.json()
+            if resp.status_code == 429:
+                retry_after = self._parse_retry_after(resp)
+                if attempt < self._max_retries:
+                    try:
+                        self._auth.force_refresh()
+                    except TokenError:
+                        pass
+                    self._sleep_before_retry(attempt, retry_after)
+                    continue
+                raise RateLimitError("Rate limited by Reddit", retry_after=retry_after)
 
-    def _get(self, path: str, params: Optional[dict] = None) -> dict:
+            if resp.status_code == 403:
+                retry_after = self._parse_retry_after(resp)
+                if retry_after is not None:
+                    if attempt < self._max_retries:
+                        try:
+                            self._auth.force_refresh()
+                        except TokenError:
+                            pass
+                        self._sleep_before_retry(attempt, retry_after)
+                        continue
+                    raise RateLimitError("Rate limited (403)", retry_after=retry_after)
+                raise RedditError(f"Forbidden (403): {path}\n{resp.text[:300]}")
+
+            if resp.status_code == 404:
+                raise NotFoundError(f"Not found: {path}")
+
+            if resp.status_code in _TRANSIENT_STATUS_CODES and attempt < self._max_retries:
+                self._sleep_before_retry(attempt)
+                continue
+
+            if resp.status_code != 200:
+                raise RedditError(f"HTTP {resp.status_code} for {path}: {resp.text[:300]}")
+
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                if attempt >= self._max_retries:
+                    raise RedditError(f"Invalid JSON for {path}") from exc
+                self._sleep_before_retry(attempt)
+                continue
+
+            if cache_key is not None:
+                self._cache.set(cache_key, payload)
+            return payload
+
+        raise RedditError(f"Request failed after retries: {path}")
+
+    def _get(self, path: str, params: Optional[dict] = None) -> Any:
         return self._request("GET", path, params=params)
-
-    def _post(
-        self,
-        path: str,
-        data: Optional[dict] = None,
-        json: Optional[dict] = None,
-        params: Optional[dict] = None,
-    ) -> dict:
-        return self._request("POST", path, data=data, json=json, params=params)
-
-    # ── Subreddit ──────────────────────────────────────────────────────
 
     def subreddit(self, name: str) -> "SubredditMethods":
         return SubredditMethods(self, name)
@@ -124,20 +244,11 @@ class Reddit:
     def subreddits(self) -> "SubredditsMethods":
         return SubredditsMethods(self)
 
-    # ── Post ───────────────────────────────────────────────────────────
-
-    def post(self, permalink: str) -> dict:
-        path = permalink.rstrip("/")
-        if not path.endswith(".json"):
-            path += ".json"
-        return self._get(path)
-
-    # ── User ───────────────────────────────────────────────────────────
+    def post(self, permalink: str) -> Any:
+        return self._get(self._normalize_permalink(permalink))
 
     def user(self, username: str) -> "UserMethods":
         return UserMethods(self, username)
-
-    # ── Search ─────────────────────────────────────────────────────────
 
     def search(
         self,
@@ -201,9 +312,19 @@ class SubredditMethods:
     def wiki(self, page: str = "index") -> dict:
         return self._client._get(f"/r/{self._name}/wiki/{page}.json")
 
-    def search(self, query: str, sort: str = "relevance", time_filter: str = "all", limit: int = 25) -> dict:
+    def search(
+        self,
+        query: str,
+        sort: str = "relevance",
+        time_filter: str = "all",
+        limit: int = 25,
+    ) -> dict:
         return self._client.search(
-            query, sort=sort, time_filter=time_filter, limit=limit, subreddit=self._name
+            query,
+            sort=sort,
+            time_filter=time_filter,
+            limit=limit,
+            subreddit=self._name,
         )
 
 
@@ -244,12 +365,3 @@ class UserMethods:
 
     def comments(self, **kwargs) -> dict:
         return self._listing("comments", **kwargs)
-
-    def upvoted(self, **kwargs) -> dict:
-        return self._listing("upvoted", **kwargs)
-
-    def downvoted(self, **kwargs) -> dict:
-        return self._listing("downvoted", **kwargs)
-
-    def saved(self, **kwargs) -> dict:
-        return self._listing("saved", **kwargs)

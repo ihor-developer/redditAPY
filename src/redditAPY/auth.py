@@ -1,12 +1,12 @@
 import base64
 import random
 import string
-import time
 import threading
+import time
 from typing import Optional
 
-from curl_cffi import requests as cffi_requests
 from curl_cffi.requests import Session
+from curl_cffi.requests.exceptions import RequestException
 
 from .exceptions import TokenError
 
@@ -14,6 +14,8 @@ _WEB_CLIENT_CREDENTIALS = "M1hmQkpXbGlIdnFBQ25YcmZJWWxMdzo="
 _ANDROID_CLIENT_ID = "ohXpoqrZYub1kg"
 _TOKEN_URL_WEB = "https://www.reddit.com/api/v1/access_token"
 _TOKEN_URL_ANDROID = "https://www.reddit.com/auth/v2/oauth/access-token/loid"
+_WEB_IMPERSONATE = "chrome124"
+_ANDROID_IMPERSONATIONS = ("chrome_android", "chrome124")
 
 _BROWSER_USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
@@ -88,13 +90,22 @@ class Authenticator:
             "grant_type": "installed_client",
             "device_id": self._web_device_id,
         }
-        resp = self._session.post(
-            _TOKEN_URL_WEB, headers=headers, data=data, timeout=10,
-            impersonate="chrome124",
-        )
+        try:
+            resp = self._session.post(
+                _TOKEN_URL_WEB,
+                headers=headers,
+                data=data,
+                timeout=10,
+                impersonate=_WEB_IMPERSONATE,
+            )
+        except RequestException as exc:
+            raise TokenError(f"Web auth transport error: {exc}") from exc
         if resp.status_code != 200:
             raise TokenError(f"Web auth failed ({resp.status_code}): {resp.text[:300]}")
-        body = resp.json()
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise TokenError("Web auth returned invalid JSON") from exc
         if "error" in body:
             raise TokenError(f"Web auth error: {body['error']}")
         return OAuthToken(
@@ -106,7 +117,7 @@ class Authenticator:
                 "User-Agent": ua,
                 "Origin": "https://www.reddit.com",
             },
-            impersonate="chrome124",
+            impersonate=_WEB_IMPERSONATE,
         )
 
     def _get_android_token(self) -> OAuthToken:
@@ -129,30 +140,46 @@ class Authenticator:
             "Authorization": f"Basic {b64_creds}",
         }
         payload = {"scopes": ["*", "email", "pii"]}
-        resp = self._session.post(
-            _TOKEN_URL_ANDROID, headers=headers, json=payload, timeout=10,
-            impersonate="chrome124",
-        )
-        if resp.status_code != 200:
-            raise TokenError(f"Android auth failed ({resp.status_code}): {resp.text[:300]}")
-        body = resp.json()
-        if "error" in body:
-            raise TokenError(f"Android auth error: {body['error']}")
-        return OAuthToken(
-            access_token=body["access_token"],
-            expires_in=body.get("expires_in", 3600),
-            scope=body.get("scope", "*"),
-            device_id=self._android_device_id,
-            request_headers={
-                "User-Agent": ua,
-                "client-vendor-id": self._android_device_id,
-                "X-Reddit-Device-Id": self._android_device_id,
-                "x-reddit-retry": "algo=no-retries",
-                "x-reddit-compression": "1",
-                "x-reddit-qos": str(round(random.uniform(1.0, 100.0), 2)),
-            },
-            impersonate="chrome124",
-        )
+        errors: list[str] = []
+        for impersonate in _ANDROID_IMPERSONATIONS:
+            try:
+                resp = self._session.post(
+                    _TOKEN_URL_ANDROID,
+                    headers=headers,
+                    json=payload,
+                    timeout=10,
+                    impersonate=impersonate,
+                )
+            except RequestException as exc:
+                errors.append(f"{impersonate}: transport error: {exc}")
+                continue
+            if resp.status_code != 200:
+                errors.append(f"{impersonate}: HTTP {resp.status_code}: {resp.text[:300]}")
+                continue
+            try:
+                body = resp.json()
+            except ValueError:
+                errors.append(f"{impersonate}: invalid JSON")
+                continue
+            if "error" in body:
+                errors.append(f"{impersonate}: auth error: {body['error']}")
+                continue
+            return OAuthToken(
+                access_token=body["access_token"],
+                expires_in=body.get("expires_in", 3600),
+                scope=body.get("scope", "*"),
+                device_id=self._android_device_id,
+                request_headers={
+                    "User-Agent": ua,
+                    "client-vendor-id": self._android_device_id,
+                    "X-Reddit-Device-Id": self._android_device_id,
+                    "x-reddit-retry": "algo=no-retries",
+                    "x-reddit-compression": "1",
+                    "x-reddit-qos": str(round(random.uniform(1.0, 100.0), 2)),
+                },
+                impersonate=impersonate,
+            )
+        raise TokenError(f"Android auth failed: {'; '.join(errors)}")
 
     def get_token(self) -> OAuthToken:
         with self._lock:
@@ -161,14 +188,23 @@ class Authenticator:
             return self._refresh_token()
 
     def _refresh_token(self) -> OAuthToken:
+        errors: list[str] = []
+        android_failed = False
         if self._use_android:
             try:
                 self._token = self._get_android_token()
                 return self._token
-            except TokenError:
+            except TokenError as exc:
+                errors.append(f"android: {exc}")
+                android_failed = True
+        try:
+            self._token = self._get_web_token()
+            if android_failed:
                 self._use_android = False
-        self._token = self._get_web_token()
-        return self._token
+            return self._token
+        except TokenError as exc:
+            errors.append(f"web: {exc}")
+            raise TokenError("; ".join(errors)) from exc
 
     def force_refresh(self) -> OAuthToken:
         with self._lock:
