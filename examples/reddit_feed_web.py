@@ -28,7 +28,13 @@ class FeedApp:
     def close(self) -> None:
         self.reddit.close()
 
-    def subreddit_payload(self, subreddit: str, sort: str, limit: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    def subreddit_payload(
+        self,
+        subreddit: str,
+        sort: str,
+        limit: int,
+        include_stickied: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         normalized = normalize_subreddit(subreddit)
         if not normalized:
             raise RedditError("Subreddit is required.")
@@ -44,7 +50,7 @@ class FeedApp:
         }
         if sort not in listing_map:
             raise RedditError(f"Unsupported sort: {sort}")
-        listing = listing_map[sort](limit=limit)
+        listing = listing_map[sort](limit=limit, include_stickied=include_stickied)
         return about, listing
 
 
@@ -76,26 +82,48 @@ class FeedHandler(BaseHTTPRequestHandler):
         subreddit = first_value(query, "subreddit", "")
         sort = first_value(query, "sort", "hot")
         limit = int_value(query, "limit", 10)
+        include_stickied = bool_value(query, "include_stickied", True)
         about = None
         listing = None
         error = None
         if subreddit:
             try:
-                about, listing = self.app.subreddit_payload(subreddit, sort, limit)
+                about, listing = self.app.subreddit_payload(
+                    subreddit,
+                    sort,
+                    limit,
+                    include_stickied=include_stickied,
+                )
             except (NotFoundError, RateLimitError, RedditError) as exc:
                 error = str(exc)
 
-        body = render_index_html(subreddit, sort, limit, about, listing, error)
+        body = render_index_html(
+            subreddit,
+            sort,
+            limit,
+            include_stickied,
+            about,
+            listing,
+            error,
+        )
         self.write_response(HTTPStatus.OK, body.encode("utf-8"), "text/html; charset=utf-8")
 
     def handle_json(self, parsed) -> None:
         try:
+            query = parse_qs(parsed.query)
             subreddit, sort, limit = request_params(parsed.query)
-            about, listing = self.app.subreddit_payload(subreddit, sort, limit)
+            include_stickied = bool_value(query, "include_stickied", True)
+            about, listing = self.app.subreddit_payload(
+                subreddit,
+                sort,
+                limit,
+                include_stickied=include_stickied,
+            )
             payload = {
                 "subreddit": about["data"]["display_name"],
                 "sort": sort,
                 "limit": limit,
+                "include_stickied": include_stickied,
                 "about": about["data"],
                 "listing": listing["data"],
             }
@@ -106,8 +134,15 @@ class FeedHandler(BaseHTTPRequestHandler):
 
     def handle_rss(self, parsed) -> None:
         try:
+            query = parse_qs(parsed.query)
             subreddit, sort, limit = request_params(parsed.query)
-            about, listing = self.app.subreddit_payload(subreddit, sort, limit)
+            include_stickied = bool_value(query, "include_stickied", True)
+            about, listing = self.app.subreddit_payload(
+                subreddit,
+                sort,
+                limit,
+                include_stickied=include_stickied,
+            )
             body = build_rss(about, listing, sort).encode("utf-8")
             self.write_response(HTTPStatus.OK, body, "application/rss+xml; charset=utf-8")
         except (NotFoundError, RateLimitError, RedditError) as exc:
@@ -154,6 +189,12 @@ def int_value(query: dict[str, list[str]], key: str, default: int) -> int:
         return int(value)
     except ValueError:
         return default
+
+
+def bool_value(query: dict[str, list[str]], key: str, default: bool) -> bool:
+    values = query.get(key)
+    value = (values[-1] if values else ("1" if default else "0")).strip().lower()
+    return value not in {"0", "false", "no", "off"}
 
 
 def request_params(raw_query: str) -> tuple[str, str, int]:
@@ -218,12 +259,20 @@ def render_index_html(
     subreddit: str,
     sort: str,
     limit: int,
+    include_stickied: bool,
     about: dict[str, Any] | None,
     listing: dict[str, Any] | None,
     error: str | None,
 ) -> str:
     escaped_subreddit = html.escape(subreddit)
-    query = urlencode({"subreddit": subreddit, "sort": sort, "limit": limit})
+    query = urlencode(
+        {
+            "subreddit": subreddit,
+            "sort": sort,
+            "limit": limit,
+            "include_stickied": "1" if include_stickied else "0",
+        }
+    )
     content = ""
     if error:
         content = f'<div class="error">{html.escape(error)}</div>'
@@ -264,9 +313,11 @@ def render_index_html(
   <style>
     body {{ font-family: Arial, sans-serif; margin: 0; background: #f5f5f5; color: #111; }}
     main {{ max-width: 860px; margin: 40px auto; padding: 24px; background: #fff; border: 1px solid #ddd; }}
-    form {{ display: grid; grid-template-columns: 1.8fr 1fr 0.7fr auto; gap: 12px; margin-bottom: 24px; }}
+    form {{ display: grid; grid-template-columns: 1.8fr 1fr 0.7fr auto auto; gap: 12px; margin-bottom: 24px; }}
     input, select, button {{ padding: 10px 12px; font: inherit; border: 1px solid #bbb; }}
     button {{ background: #111; color: #fff; cursor: pointer; }}
+    label.toggle {{ display: flex; align-items: center; gap: 8px; font-size: 14px; white-space: nowrap; }}
+    label.toggle input {{ padding: 0; }}
     .links {{ display: flex; gap: 12px; margin: 16px 0; }}
     .error {{ padding: 12px; background: #fff3f3; border: 1px solid #d99; }}
     ol {{ padding-left: 20px; }}
@@ -284,6 +335,8 @@ def render_index_html(
       <input type="text" name="subreddit" placeholder="Subreddit, for example Python" value="{escaped_subreddit}">
       <select name="sort">{sort_options}</select>
       <input type="number" name="limit" min="1" max="100" value="{limit}">
+      <input type="hidden" name="include_stickied" value="0">
+      <label class="toggle"><input type="checkbox" name="include_stickied" value="1"{" checked" if include_stickied else ""}>Include stickied</label>
       <button type="submit">Load</button>
     </form>
     <p>Enter a subreddit, then open the generated JSON or RSS feed.</p>

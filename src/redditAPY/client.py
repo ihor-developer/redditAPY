@@ -282,14 +282,57 @@ class SubredditMethods:
         self._name = name.lower()
 
     def _listing(self, sort: str, **kwargs) -> dict:
-        params: dict[str, Any] = {"limit": kwargs.get("limit", 25)}
+        limit = kwargs.get("limit", 25)
+        include_stickied = kwargs.get("include_stickied", True)
+        params: dict[str, Any] = {"limit": limit}
         if kwargs.get("after"):
             params["after"] = kwargs["after"]
         if kwargs.get("before"):
             params["before"] = kwargs["before"]
         if kwargs.get("time_filter") and sort in ("top", "controversial"):
             params["t"] = kwargs["time_filter"]
-        return self._client._get(f"/r/{self._name}/{sort}.json", params=params)
+        if include_stickied or kwargs.get("before"):
+            response = self._client._get(f"/r/{self._name}/{sort}.json", params=params)
+            if include_stickied:
+                return response
+            return self._filtered_listing_response(response, limit)
+
+        children: list[dict[str, Any]] = []
+        after = params.get("after")
+        response = None
+        while len(children) < limit:
+            page_params = dict(params)
+            page_params["limit"] = min(100, max(limit - len(children) + 4, 10))
+            if after:
+                page_params["after"] = after
+            response = self._client._get(f"/r/{self._name}/{sort}.json", params=page_params)
+            page_children = response["data"]["children"]
+            if not page_children:
+                break
+            children.extend(
+                child for child in page_children if not child["data"].get("stickied")
+            )
+            after = response["data"].get("after")
+            if not after:
+                break
+        if response is None:
+            response = self._client._get(f"/r/{self._name}/{sort}.json", params=params)
+        return self._filtered_listing_response(response, limit, children)
+
+    @staticmethod
+    def _filtered_listing_response(
+        response: dict[str, Any],
+        limit: int,
+        children: list[dict[str, Any]] | None = None,
+    ) -> dict:
+        if children is None:
+            children = [
+                child for child in response["data"]["children"] if not child["data"].get("stickied")
+            ]
+        data = dict(response["data"])
+        data["children"] = children[:limit]
+        data["dist"] = len(data["children"])
+        return {**response, "data": data}
 
     def hot(self, **kwargs) -> dict:
         return self._listing("hot", **kwargs)

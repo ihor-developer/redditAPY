@@ -134,6 +134,44 @@ class RedditClientTests(unittest.TestCase):
     def test_best_listing_is_exposed(self):
         self.assertTrue(hasattr(SubredditMethods, "best"))
 
+    def test_listing_can_exclude_stickied_and_fill_limit(self):
+        reddit = Reddit(cache_ttl=0, max_retries=0)
+        reddit._auth = FakeAuth()
+        reddit._session = FakeSession(
+            [
+                FakeResponse(
+                    200,
+                    {
+                        "data": {
+                            "after": "page-2",
+                            "children": [
+                                {"data": {"id": "a", "stickied": True}},
+                                {"data": {"id": "b", "stickied": True}},
+                                {"data": {"id": "c", "stickied": False}},
+                            ],
+                        }
+                    },
+                ),
+                FakeResponse(
+                    200,
+                    {
+                        "data": {
+                            "after": None,
+                            "children": [
+                                {"data": {"id": "d", "stickied": False}},
+                                {"data": {"id": "e", "stickied": False}},
+                            ],
+                        }
+                    },
+                ),
+            ]
+        )
+
+        payload = reddit.subreddit("python").best(limit=2, include_stickied=False)
+
+        self.assertEqual([child["data"]["id"] for child in payload["data"]["children"]], ["c", "d"])
+        self.assertEqual(len(reddit._session.calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
