@@ -300,6 +300,9 @@ class SubredditMethods:
     def rising(self, **kwargs) -> dict:
         return self._listing("rising", **kwargs)
 
+    def best(self, **kwargs) -> dict:
+        return self._listing("best", **kwargs)
+
     def top(self, time_filter: str = "day", **kwargs) -> dict:
         return self._listing("top", time_filter=time_filter, **kwargs)
 

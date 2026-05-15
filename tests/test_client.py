@@ -2,7 +2,7 @@ import unittest
 
 from curl_cffi.requests.exceptions import RequestException
 
-from redditAPY.client import Reddit, UserMethods
+from redditAPY.client import Reddit, SubredditMethods, UserMethods
 from redditAPY.exceptions import TokenError
 
 
@@ -130,6 +130,9 @@ class RedditClientTests(unittest.TestCase):
         self.assertFalse(hasattr(UserMethods, "upvoted"))
         self.assertFalse(hasattr(UserMethods, "downvoted"))
         self.assertFalse(hasattr(UserMethods, "saved"))
+
+    def test_best_listing_is_exposed(self):
+        self.assertTrue(hasattr(SubredditMethods, "best"))
 
 
 if __name__ == "__main__":

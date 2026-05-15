@@ -36,6 +36,7 @@ class FeedApp:
         about = self.reddit.subreddit(normalized).about()
         methods = self.reddit.subreddit(normalized)
         listing_map = {
+            "best": methods.best,
             "hot": methods.hot,
             "new": methods.new,
             "rising": methods.rising,
@@ -75,7 +76,6 @@ class FeedHandler(BaseHTTPRequestHandler):
         subreddit = first_value(query, "subreddit", "")
         sort = first_value(query, "sort", "hot")
         limit = int_value(query, "limit", 10)
-
         about = None
         listing = None
         error = None
@@ -223,7 +223,6 @@ def render_index_html(
     error: str | None,
 ) -> str:
     escaped_subreddit = html.escape(subreddit)
-    escaped_sort = html.escape(sort)
     query = urlencode({"subreddit": subreddit, "sort": sort, "limit": limit})
     content = ""
     if error:
@@ -254,7 +253,7 @@ def render_index_html(
 
     sort_options = "".join(
         f'<option value="{value}"{" selected" if value == sort else ""}>{value}</option>'
-        for value in ("hot", "new", "rising", "top")
+        for value in ("best", "hot", "new", "rising", "top")
     )
     return f"""<!doctype html>
 <html lang="en">
